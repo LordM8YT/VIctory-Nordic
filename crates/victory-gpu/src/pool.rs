@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([12 * GIB, 6 * GIB, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([8 * GIB, 6 * GIB, 0, 0]), true), SPARE_KEPT_SMALL_GPU);
         assert_eq!(spares(Some([12 * GIB, 8 * GIB, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
