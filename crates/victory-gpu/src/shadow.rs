@@ -5884,19 +5884,33 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // frame. Reuse idle buffers of the same size, and do all allocation/mapping
     // after releasing EXACT: the recording threads all ask this path.
     if exact_reuse() {
+        let budget = exact_pool_budget();
         let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = pool.iter().fold(0u64, |total, (bytes, buffers)| {
+            total.saturating_add(bytes.saturating_mul(buffers.len() as u64))
+        });
+        // Under pressure, shed the largest cached buffers first. This keeps
+        // the reuse win without retaining gigabytes on a 16 GiB host.
+        if held > budget {
+            for (&bytes, buffers) in pool.iter_mut().rev() {
+                while held > budget && buffers.pop().is_some() {
+                    held = held.saturating_sub(bytes);
+                }
+            }
+            pool.retain(|_, buffers| !buffers.is_empty());
+        }
         for shadow in freed.drain(..) {
             if Arc::strong_count(&shadow) == 1
                 && shadow.place.is_none()
                 && shadow.card.is_none()
                 && !shadow.mapped
             {
-                let held: usize = pool.values().map(Vec::len).sum();
-                if held < 1024 {
-                    let bytes = shadow.len.next_multiple_of(256);
+                let bytes = shadow.len.next_multiple_of(256);
+                if held.saturating_add(bytes) <= budget {
                     pool.entry(bytes)
                         .or_default()
                         .push((shadow.buffer.clone(), shadow.data as usize));
+                    held = held.saturating_add(bytes);
                 }
             }
         }
@@ -5938,6 +5952,29 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 // Reuse strategy adapted from Kitty6 commit 9eb362c9eb (GPL-3.0).
+/// A byte budget for the exact-copy reuse pool. On limited-memory hosts it
+/// is deliberately small, and shrinks further when residency is pressured.
+fn exact_pool_budget_for(critical: bool, pressured: bool, limited: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if critical {
+        64 * MIB
+    } else if pressured {
+        128 * MIB
+    } else if limited {
+        256 * MIB
+    } else {
+        1024 * MIB
+    }
+}
+
+fn exact_pool_budget() -> u64 {
+    exact_pool_budget_for(
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+    )
+}
+
 /// Whether buffers of copies of views' own bytes let go of are reused by size.
 /// On by default; VICTORY_EXACT_REUSE=0 restores allocation on every miss.
 fn exact_reuse() -> bool {
@@ -6007,6 +6044,20 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+}
+
+#[cfg(test)]
+mod exact_pool_tests {
+    use super::exact_pool_budget_for;
+
+    #[test]
+    fn exact_copy_pool_shrinks_with_memory_pressure() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_pool_budget_for(false, false, false), 1024 * MIB);
+        assert_eq!(exact_pool_budget_for(false, false, true), 256 * MIB);
+        assert_eq!(exact_pool_budget_for(false, true, true), 128 * MIB);
+        assert_eq!(exact_pool_budget_for(true, true, true), 64 * MIB);
     }
 }
 
