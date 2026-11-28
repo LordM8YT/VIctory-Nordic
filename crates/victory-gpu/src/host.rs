@@ -3063,30 +3063,40 @@ mod relay_tests {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        let requested = std::env::var("VICTORY_LATE_WAIT_LISTS")
+    static REQUESTED: OnceLock<usize> = OnceLock::new();
+    static LAST_LOGGED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let requested = *REQUESTED.get_or_init(|| {
+        std::env::var("VICTORY_LATE_WAIT_LISTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(256)
-            .max(1);
-        if !smart_scheduler_enabled() {
-            return requested;
-        }
-        let available = available_physical_ram().unwrap_or(0);
-        let pressured = crate::residency::pressured();
-        let critical = crate::residency::critical_commit();
-        let limit = crate::scheduler::in_flight_limit(requested, available, pressured, critical);
+            .max(1)
+    });
+    if !smart_scheduler_enabled() {
+        return requested;
+    }
+
+    // Refresh the cap as memory pressure changes during play. The residency
+    // sampler updates headroom once per second; critical_commit has its own
+    // throttled OS sample, so this stays cheap on the submission path.
+    let available = crate::residency::headroom()
+        .or_else(available_physical_ram)
+        .unwrap_or(0);
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let limit = crate::scheduler::in_flight_limit(requested, available, pressured, critical);
+    if LAST_LOGGED.swap(limit, Ordering::Relaxed) != limit {
         tracing::info!(
             requested_lists = requested,
             max_in_flight = limit,
-            physical_free_mib = available >> 20,
+            available_headroom_mib = available >> 20,
             memory_pressure = pressured,
             critical_commit = critical,
-            "Victory Smart Scheduler enabled: bounded stage-1 GPU overlap"
+            "Victory Smart Scheduler adjusted its bounded stage-1 GPU overlap"
         );
-        limit
-    })
+    }
+    limit
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
