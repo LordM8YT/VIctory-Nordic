@@ -54,7 +54,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure {
+        } else if pressure || crate::residency::limited_host_ram() {
+            // On <=32 GiB hosts, keep at most one empty 64 MiB upload block.
+            // Staging buffers are system RAM, unlike the texture heap pool;
+            // retaining several empty blocks competes directly with the title.
             1
         } else {
             limit
