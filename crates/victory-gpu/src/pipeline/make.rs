@@ -549,12 +549,22 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let limited_ram = crate::residency::limited_host_ram();
+        // Pipeline compilation competes with the title's recording and list
+        // translation threads. On small-memory machines, size this pool by
+        // physical cores, not SMT logical processors: 8 logical threads on a
+        // 4-core CPU must not be mistaken for 8 independent compile slots.
+        let processors = if limited_ram {
+            crate::cores::physical_core_count().max(2)
+        } else {
+            std::thread::available_parallelism().map_or(2, |n| n.get())
+        };
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+            processors,
+            limited_ram,
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -628,7 +638,7 @@ mod tests {
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
         assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
+        assert_eq!(worker_count_for(None, 16, true), 8);\n        assert_eq!(worker_count_for(None, 4, true), 3);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
     }
