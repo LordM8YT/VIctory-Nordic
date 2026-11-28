@@ -134,7 +134,11 @@ fn physical_core_count_of(all: &[Cpu]) -> usize {
     cores.len()
 }
 
-pub(crate) fn physical_core_count() -> usize {\n    physical_core_count_of(&cpus())\n}\n\npub(crate) fn list_threads() -> usize {
+pub(crate) fn physical_core_count() -> usize {
+    physical_core_count_of(&cpus())
+}
+
+pub(crate) fn list_threads() -> usize {
     own().map_or_else(
         || (physical_core_count() / 2).clamp(2, 8),
         |own| (own.len() / 4).clamp(2, 8),
