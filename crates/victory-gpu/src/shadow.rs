@@ -5937,6 +5937,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(kept.clone())
 }
 
+// Reuse strategy adapted from Kitty6 commit 9eb362c9eb (GPL-3.0).
 /// Whether buffers of copies of views' own bytes let go of are reused by size.
 /// On by default; VICTORY_EXACT_REUSE=0 restores allocation on every miss.
 fn exact_reuse() -> bool {
