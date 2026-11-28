@@ -52,16 +52,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure || crate::residency::limited_host_ram() {
-            // On <=32 GiB hosts, keep at most one empty 64 MiB upload block.
-            // Staging buffers are system RAM, unlike the texture heap pool;
-            // retaining several empty blocks competes directly with the title.
-            1
-        } else {
-            limit
-        };
+        let staging_limit = staging_spare_limit(
+            limit,
+            pressure,
+            crate::residency::critical_commit(),
+            crate::residency::limited_host_ram(),
+        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
@@ -70,6 +66,16 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
+    }
+}
+
+fn staging_spare_limit(limit: usize, pressure: bool, critical: bool, limited_ram: bool) -> usize {
+    if critical {
+        0
+    } else if pressure || limited_ram {
+        1
+    } else {
+        limit
     }
 }
 
@@ -743,6 +749,14 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn staging_pool_keeps_little_idle_system_memory_on_lower_ram_hosts() {
+        assert_eq!(staging_spare_limit(8, false, false, true), 1);
+        assert_eq!(staging_spare_limit(8, true, false, false), 1);
+        assert_eq!(staging_spare_limit(8, false, true, true), 0);
+        assert_eq!(staging_spare_limit(8, false, false, false), 8);
     }
 
     #[test]
