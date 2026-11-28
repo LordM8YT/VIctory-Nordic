@@ -123,7 +123,7 @@ fn own() -> Option<&'static Vec<u32>> {
 /// so use half the physical cores as a conservative starting point instead
 /// of blindly starting eight workers on every machine. This is a topology
 /// heuristic, not a claim of measured FPS on every processor.
-fn physical_core_count(all: &[Cpu]) -> usize {
+fn physical_core_count_of(all: &[Cpu]) -> usize {
     let mut cores = Vec::new();
     for cpu in all {
         let key = (cpu.cache, cpu.core);
@@ -134,9 +134,9 @@ fn physical_core_count(all: &[Cpu]) -> usize {
     cores.len()
 }
 
-pub(crate) fn list_threads() -> usize {
+pub(crate) fn physical_core_count() -> usize {\n    physical_core_count_of(&cpus())\n}\n\npub(crate) fn list_threads() -> usize {
     own().map_or_else(
-        || (physical_core_count(&cpus()) / 2).clamp(2, 8),
+        || (physical_core_count() / 2).clamp(2, 8),
         |own| (own.len() / 4).clamp(2, 8),
     )
 }
@@ -366,8 +366,8 @@ mod tests {
         let one: Vec<Cpu> = (0..8u8).map(|n| Cpu { id: 256 + u32::from(n), logical: n, cache: 0, core: n / 2 }).collect();
         assert_eq!(own_of("auto", &one), None);
         assert_eq!(own_of("fast", &all), None);
-        assert_eq!(physical_core_count(&all), 4);
-        assert_eq!(physical_core_count(&one), 4);
+        assert_eq!(physical_core_count_of(&all), 4);
+        assert_eq!(physical_core_count_of(&one), 4);
         assert!(!cpus().is_empty());
     }
 
