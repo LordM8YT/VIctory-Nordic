@@ -38,6 +38,7 @@ struct Cpu {
     id: u32,
     logical: u8,
     cache: u8,
+    core: u8,
 }
 
 fn cpus() -> Vec<Cpu> {
@@ -60,7 +61,7 @@ fn cpus() -> Vec<Cpu> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            all.push(Cpu { id: set.Id, logical: set.LogicalProcessorIndex, cache: set.LastLevelCacheIndex });
+            all.push(Cpu { id: set.Id, logical: set.LogicalProcessorIndex, cache: set.LastLevelCacheIndex, core: set.CoreIndex });
         }
         at += info.Size as usize;
     }
@@ -116,16 +117,28 @@ fn own() -> Option<&'static Vec<u32>> {
 ///
 /// Eight on sixteen processors of our own, beside the thread that prepares
 /// submissions, its eight helpers and the pools, were more threads than those
-/// processors run at a time: the usual frame was shorter than with the
-/// threads on every processor, and one frame in ten far longer. With four,
-/// five and six in their place (the prologue's cell, Ryzen 9 9950X3D, RTX
-/// 3090 Ti, Series S profile, DLSS off, medians of five-second readings and
-/// the lowest of them): 39.4 and 38.2 frames a second, 38.8 and 37.5, 39.0
-/// and 36.4; with eight 38.4 and 34.3; with eight on every processor 37.4 and
-/// 36.2. The thread that prepares submissions worked 22.8 ms a frame with
-/// four where it worked 24.4.
+/// processors run at a time. With four, five and six in their place (the
+/// prologue's cell, Ryzen 9 9950X3D, RTX 3090 Ti): 39.4, 38.8 and 39.0 FPS;
+/// with eight 38.4. On a single-cache CPU there is no separate die to reserve,
+/// so use half the physical cores as a conservative starting point instead
+/// of blindly starting eight workers on every machine. This is a topology
+/// heuristic, not a claim of measured FPS on every processor.
+fn physical_core_count(all: &[Cpu]) -> usize {
+    let mut cores = Vec::new();
+    for cpu in all {
+        let key = (cpu.cache, cpu.core);
+        if !cores.contains(&key) {
+            cores.push(key);
+        }
+    }
+    cores.len()
+}
+
 pub(crate) fn list_threads() -> usize {
-    own().map_or(8, |own| (own.len() / 4).clamp(2, 8))
+    own().map_or_else(
+        || (physical_core_count(&cpus()) / 2).clamp(2, 8),
+        |own| (own.len() / 4).clamp(2, 8),
+    )
 }
 
 /// The processors our own threads run on, where a start names them
@@ -343,16 +356,18 @@ mod tests {
 
     #[test]
     fn our_own_processors_are_a_range_or_the_other_caches() {
-        let all: Vec<Cpu> = (0..8u8).map(|n| Cpu { id: 256 + u32::from(n), logical: n, cache: n / 4 }).collect();
+        let all: Vec<Cpu> = (0..8u8).map(|n| Cpu { id: 256 + u32::from(n), logical: n, cache: n / 4, core: n / 2 }).collect();
         assert_eq!(own_of("4-7", &all), Some(vec![260, 261, 262, 263]));
         assert_eq!(own_of(" 6 - 9 ", &all), Some(vec![262, 263]));
         assert_eq!(own_of("auto", &all), Some(vec![260, 261, 262, 263]));
         // All of them, none of them, one cache, nonsense: nothing asked for.
         assert_eq!(own_of("0-7", &all), None);
         assert_eq!(own_of("9-12", &all), None);
-        let one: Vec<Cpu> = (0..8u8).map(|n| Cpu { id: 256 + u32::from(n), logical: n, cache: 0 }).collect();
+        let one: Vec<Cpu> = (0..8u8).map(|n| Cpu { id: 256 + u32::from(n), logical: n, cache: 0, core: n / 2 }).collect();
         assert_eq!(own_of("auto", &one), None);
         assert_eq!(own_of("fast", &all), None);
+        assert_eq!(physical_core_count(&all), 4);
+        assert_eq!(physical_core_count(&one), 4);
         assert!(!cpus().is_empty());
     }
 
