@@ -72,6 +72,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod scheduler;
 pub mod resource;
 pub mod save_share;
 pub mod root;
