@@ -48,3 +48,12 @@ jobs:
           name: victory-windows-x64
           path: target/release/victory.exe
           if-no-files-found: error
+      # A separate diagnostics binary is intentionally not the performance
+      # build: its extra counters and memory-map sampling help find bottlenecks.
+      - name: Build VIctory profiling executable
+        run: cargo build -p victory --release --features diagnostics --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-windows-x64-diagnostics
+          path: target/release/victory.exe
+          if-no-files-found: error
