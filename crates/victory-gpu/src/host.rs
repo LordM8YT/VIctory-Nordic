@@ -2823,6 +2823,12 @@ pub(crate) fn late() -> bool {
     late_stage() > 0
 }
 
+/// Whether the memory-aware, bounded scheduler was explicitly requested.
+fn smart_scheduler_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMART_SCHEDULER").is_ok_and(|v| v == "1"))
+}
+
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
@@ -2834,6 +2840,9 @@ fn late_stage() -> u8 {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
+            // Our conservative scheduler opts into stage 1 only. Explicit
+            // VICTORY_LATE_WAIT values always take precedence.
+            Err(_) if smart_scheduler_enabled() => 1,
             // The relay alone: on top of stage 3.
             Err(_) if crate::shadow::relay() => 3,
             _ => 0,
@@ -3056,7 +3065,27 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        let requested = std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256)
+            .max(1);
+        if !smart_scheduler_enabled() {
+            return requested;
+        }
+        let available = available_physical_ram().unwrap_or(0);
+        let pressured = crate::residency::pressured();
+        let critical = crate::residency::critical_commit();
+        let limit = crate::scheduler::in_flight_limit(requested, available, pressured, critical);
+        tracing::info!(
+            requested_lists = requested,
+            max_in_flight = limit,
+            physical_free_mib = available >> 20,
+            memory_pressure = pressured,
+            critical_commit = critical,
+            "Victory Smart Scheduler enabled: bounded stage-1 GPU overlap"
+        );
+        limit
     })
 }
 
