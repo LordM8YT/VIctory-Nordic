@@ -2840,11 +2840,13 @@ fn late_stage() -> u8 {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
-            // Our conservative scheduler opts into stage 1 only. Explicit
-            // VICTORY_LATE_WAIT values always take precedence.
-            Err(_) if smart_scheduler_enabled() => 1,
-            // The relay alone: on top of stage 3.
+            // Keep the relay's stage-3 asynchronous present when the
+            // launch profile enables it. The smart scheduler still bounds
+            // its in-flight host lists in late_most(), so this does not
+            // restore the unbounded queue. Without relay, opt into stage 1.
+            // Explicit VICTORY_LATE_WAIT values always take precedence.
             Err(_) if crate::shadow::relay() => 3,
+            Err(_) if smart_scheduler_enabled() => 1,
             _ => 0,
         }
     })
