@@ -1958,24 +1958,43 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
-/// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
-/// (0: none): up to four times as many where the host heap has the room (a
-/// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
-/// sets the most). 2^18 ran out in the title's bigger places (session
-/// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
-/// refused, with 2,639 indirect draws and dispatches).
+/// A capped host heap (1,000,000 views) needs more dynamic slots while
+/// areas stream in. NVIDIA measured dropped draws with 262,144 and none
+/// with 393,216 on the same recorded walk. Keep the larger allocation only
+/// for the known 1,000,000-slot cap; other smaller limits retain the old
+/// conservative value.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
+/// Pure sizing logic so capped and uncapped heaps can be tested without a GPU.
+fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> u32 {
+    if null < PORTABLE_VIEWS {
+        if null != PORTABLE_VIEWS - 1 {
+            return DYNAMIC;
+        }
+        let ceiling = (DYNAMIC << 1).min(null.saturating_sub(1));
+        let floor = DYNAMIC.min(ceiling);
+        return match requested {
+            Some(req) => req.clamp(floor, ceiling),
+            None => {
+                let spare = (null.saturating_sub(count) & !1).min(ceiling);
+                spare.max(PORTABLE_DYNAMIC_DEFAULT.min(ceiling)).max(floor)
+            }
+        };
+    }
+    let most = requested.unwrap_or(DYNAMIC << 2);
+    null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// DYNAMIC for a heap of title slots whose null slot is null.
+/// VICTORY_DYNAMIC_SLOTS remains an explicit override.
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static REQUESTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
-        return DYNAMIC;
-    }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    dynamic_slots_for(count, null, requested)
 }
 
 impl HostHeap {
@@ -5677,6 +5696,21 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_nvidia_heap_reserves_more_dynamic_slots_for_streaming() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(400_000, null, None), 393_216);
+        assert_eq!(dynamic_slots_for(800_000, null, None), 393_216);
+        assert_eq!(dynamic_slots_for(400_000, null, Some(524_288)), 524_288);
+        assert_eq!(dynamic_slots_for(400_000, null, Some(1_000_000)), DYNAMIC << 1);
+    }
+
+    #[test]
+    fn other_capped_heaps_keep_the_conservative_dynamic_reserve() {
+        assert_eq!(dynamic_slots_for(300_000, 900_000, None), DYNAMIC);
+        assert_eq!(dynamic_slots_for(300_000, 0, None), DYNAMIC);
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
