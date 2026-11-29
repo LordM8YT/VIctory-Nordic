@@ -1678,7 +1678,7 @@ fn workers() -> &'static Workers {
                                 std::hint::spin_loop();
                             }
                             turns = turns.wrapping_add(1);
-                            if turns % 16 == 0 {
+                            if turns.is_multiple_of(16) {
                                 std::thread::yield_now();
                             }
                         }
@@ -2515,7 +2515,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -5165,7 +5165,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }
@@ -5821,7 +5821,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
 /// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5844,38 +5844,151 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
+    /// Askings between two looks for idle copies: a look walks every copy.
+    const LOOK_EVERY: u64 = 64;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    let size = len.next_multiple_of(256);
+    let mut freed = Vec::new();
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY && now >= EXACT_LOOKED.load(Ordering::Relaxed) + LOOK_EVERY {
+            EXACT_LOOKED.store(now, Ordering::Relaxed);
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately: its buffer can be reused.
+            map.retain(|_, (shadow, used)| {
+                let keep = Arc::strong_count(shadow) > 1
+                    || crate::host::references(&shadow.buffer) > 1
+                    || *used + LATELY > now;
+                if !keep {
+                    freed.push(shadow.clone());
+                }
+                keep
+            });
+        }
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+
+    // A new ring position need not allocate and map a new shared buffer every
+    // frame. Reuse idle buffers of the same size, and do all allocation/mapping
+    // after releasing EXACT: the recording threads all ask this path.
+    if exact_reuse() {
+        let budget = exact_pool_budget();
+        let mut pool = EXACT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = pool.iter().fold(0u64, |total, (bytes, buffers)| {
+            total.saturating_add(bytes.saturating_mul(buffers.len() as u64))
         });
+        // Under pressure, shed the largest cached buffers first. This keeps
+        // the reuse win without retaining gigabytes on a 16 GiB host.
+        if held > budget {
+            for (&bytes, buffers) in pool.iter_mut().rev() {
+                while held > budget && buffers.pop().is_some() {
+                    held = held.saturating_sub(bytes);
+                }
+            }
+            pool.retain(|_, buffers| !buffers.is_empty());
+        }
+        for shadow in freed.drain(..) {
+            if Arc::strong_count(&shadow) == 1
+                && shadow.place.is_none()
+                && shadow.card.is_none()
+                && !shadow.mapped
+            {
+                let bytes = shadow.len.next_multiple_of(256);
+                if held.saturating_add(bytes) <= budget {
+                    pool.entry(bytes)
+                        .or_default()
+                        .push((shadow.buffer.clone(), shadow.data as usize));
+                    held = held.saturating_add(bytes);
+                }
+            }
+        }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    drop(freed);
+
+    let reused = if exact_reuse() {
+        EXACT_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&size)
+            .and_then(Vec::pop)
+    } else {
+        None
+    };
+    let (buffer, data) = match reused {
+        Some((buffer, data)) => {
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            (buffer, data as *mut u8)
+        }
+        None => {
+            let made = host()?.shared_buffer(size)?;
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            made
+        }
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map) = &mut *guard;
+    let now = *tick;
+    // Another thread may have made the same copy meanwhile: theirs is kept.
+    let (kept, _) = map.entry((address, len)).or_insert((shadow, now));
+    Some(kept.clone())
 }
+
+// Reuse strategy adapted from Kitty6 commit 9eb362c9eb (GPL-3.0).
+/// A byte budget for the exact-copy reuse pool. On limited-memory hosts it
+/// is deliberately small, and shrinks further when residency is pressured.
+fn exact_pool_budget_for(critical: bool, pressured: bool, limited: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    if critical {
+        64 * MIB
+    } else if pressured {
+        128 * MIB
+    } else if limited {
+        256 * MIB
+    } else {
+        1024 * MIB
+    }
+}
+
+fn exact_pool_budget() -> u64 {
+    exact_pool_budget_for(
+        crate::residency::critical_commit(),
+        crate::residency::pressured(),
+        crate::residency::limited_host_ram(),
+    )
+}
+
+/// Whether buffers of copies of views' own bytes let go of are reused by size.
+/// On by default; VICTORY_EXACT_REUSE=0 restores allocation on every miss.
+fn exact_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// The asking at which idle copies were last looked for (exact).
+static EXACT_LOOKED: AtomicU64 = AtomicU64::new(0);
+
+/// Buffers and their persistent CPU mappings of copies let go of, by size.
+#[allow(clippy::type_complexity)]
+static EXACT_POOL: Mutex<BTreeMap<u64, Vec<(ID3D12Resource, usize)>>> =
+    Mutex::new(BTreeMap::new());
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
@@ -5884,16 +5997,17 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} new copies made and {:.1} buffers reused per frame, {kept} kept",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames
     );
 }
 
@@ -5930,6 +6044,20 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+}
+
+#[cfg(test)]
+mod exact_pool_tests {
+    use super::exact_pool_budget_for;
+
+    #[test]
+    fn exact_copy_pool_shrinks_with_memory_pressure() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_pool_budget_for(false, false, false), 1024 * MIB);
+        assert_eq!(exact_pool_budget_for(false, false, true), 256 * MIB);
+        assert_eq!(exact_pool_budget_for(false, true, true), 128 * MIB);
+        assert_eq!(exact_pool_budget_for(true, true, true), 64 * MIB);
     }
 }
 

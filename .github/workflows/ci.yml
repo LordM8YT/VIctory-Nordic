@@ -28,6 +28,32 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # D3D12 hardware/WARP tests share process-wide graphics state. Running
+      # tests serially avoids concurrent device creation and teardown races.
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
+
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build VIctory release executable
+        run: cargo build -p victory --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-windows-x64
+          path: target/release/victory.exe
+          if-no-files-found: error
+      # A separate diagnostics binary is intentionally not the performance
+      # build: its extra counters and memory-map sampling help find bottlenecks.
+      - name: Build VIctory profiling executable
+        run: cargo build -p victory --release --features diagnostics --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: victory-windows-x64-diagnostics
+          path: target/release/victory.exe
+          if-no-files-found: error

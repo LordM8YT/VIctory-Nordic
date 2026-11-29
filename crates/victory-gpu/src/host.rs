@@ -2823,6 +2823,12 @@ pub(crate) fn late() -> bool {
     late_stage() > 0
 }
 
+/// Whether the memory-aware, bounded scheduler was explicitly requested.
+fn smart_scheduler_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMART_SCHEDULER").is_ok_and(|v| v == "1"))
+}
+
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
@@ -2834,7 +2840,11 @@ fn late_stage() -> u8 {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
-            // The relay alone: on top of stage 3.
+            // Prefer the conservative bounded scheduler on constrained
+            // hosts. The relay's asynchronous stage 3 is used only when the
+            // smart scheduler is not enabled. Explicit VICTORY_LATE_WAIT
+            // values always take precedence.
+            Err(_) if smart_scheduler_enabled() => 1,
             Err(_) if crate::shadow::relay() => 3,
             _ => 0,
         }
@@ -3054,10 +3064,40 @@ mod relay_tests {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
+    static REQUESTED: OnceLock<usize> = OnceLock::new();
+    static LAST_LOGGED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let requested = *REQUESTED.get_or_init(|| {
+        std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256)
+            .max(1)
+    });
+    if !smart_scheduler_enabled() {
+        return requested;
+    }
+
+    // Refresh the cap as memory pressure changes during play. The residency
+    // sampler updates headroom once per second; critical_commit has its own
+    // throttled OS sample, so this stays cheap on the submission path.
+    let available = crate::residency::headroom()
+        .or_else(available_physical_ram)
+        .unwrap_or(0);
+    let pressured = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let limit = crate::scheduler::in_flight_limit(requested, available, pressured, critical);
+    if LAST_LOGGED.swap(limit, Ordering::Relaxed) != limit {
+        tracing::info!(
+            requested_lists = requested,
+            max_in_flight = limit,
+            available_headroom_mib = available >> 20,
+            memory_pressure = pressured,
+            critical_commit = critical,
+            "Victory Smart Scheduler adjusted its bounded stage-1 GPU overlap"
+        );
+    }
+    limit
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -3105,6 +3145,7 @@ struct Flight {
 }
 
 /// One thing in the line of what waits for the card, in order.
+#[allow(clippy::large_enum_variant)]
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
@@ -3331,7 +3372,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -8618,6 +8659,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[allow(dead_code)]
     Title,
     Nothing,
     /// Another part of the submission begins.

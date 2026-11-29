@@ -739,20 +739,21 @@ fn check_shader_model() -> Result<()> {
         };
         if yes {
             match fetch_d3d12(&to) {
-                Ok(()) => match {
-                    // This process is yet to load Direct3D 12: it asks for the file now there.
+                Ok(()) => {
+                    // Load the newly installed D3D12 runtime before querying its capabilities.
                     crate::match_d3d12_core();
-                    shader_model()
-                } {
-                    Some(now) if now >= needed => {
-                        println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
-                        return Ok(());
+                    let runtime_shader_model = shader_model();
+                    match runtime_shader_model {
+                        Some(now) if now >= needed => {
+                            println!("Shader model {}.{} with Microsoft's runtime. Starting the game.", now.0, now.1);
+                            return Ok(());
+                        }
+                        now => {
+                            let now = now.unwrap_or(found);
+                            println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
+                        }
                     }
-                    now => {
-                        let now = now.unwrap_or(found);
-                        println!("With Microsoft's runtime the GPU still runs shader model {}.{}.", now.0, now.1);
-                    }
-                },
+                }
                 Err(e) => println!("{e:#}"),
             }
         }

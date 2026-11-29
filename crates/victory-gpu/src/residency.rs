@@ -1,4 +1,4 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -95,21 +95,36 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+fn next_pressure(was: bool, physical: u64, commit: u64, total_physical: u64) -> bool {
+    // A 16 GiB machine has much less room for the title, Windows and the
+    // compatibility layer to compete for resident pages. Enter pressure
+    // earlier there so speculative texture uploads yield before paging
+    // becomes severe. Keep the existing thresholds on larger machines.
+    let (enter_physical, enter_commit, leave_physical, leave_commit) =
+        if total_physical <= 16 * GIB {
+            // On a 16 GiB PC the game, Windows and the layer compete for
+            // resident pages. Start yielding speculative texture work sooner
+            // so paging does not become the frame-time bottleneck; require
+            // both physical and commit headroom to recover.
+            (6 * GIB, 8 * GIB, 8 * GIB, 10 * GIB)
+        } else {
+            (3 * GIB, 4 * GIB, 5 * GIB, 6 * GIB)
+        };
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < leave_physical || commit < leave_commit
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= enter_physical || commit <= enter_commit
     }
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (physical, commit, total_physical) =
+        (status.ullAvailPhys, status.ullAvailPageFile, status.ullTotalPhys);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit, total_physical);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -179,12 +194,22 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, 32 * GIB));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, 32 * GIB));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, 32 * GIB));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, 32 * GIB));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, 32 * GIB));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, 32 * GIB));
+    }
+
+    #[test]
+    fn sixteen_gib_hosts_enter_pressure_before_paging_and_recover_with_headroom() {
+        assert!(next_pressure(false, 5 * GIB, 12 * GIB, 16 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 7 * GIB, 16 * GIB));
+        assert!(next_pressure(true, 7 * GIB, 11 * GIB, 16 * GIB));
+        assert!(next_pressure(true, 9 * GIB, 9 * GIB, 16 * GIB));
+        assert!(!next_pressure(true, 8 * GIB, 10 * GIB, 16 * GIB));
+        assert!(!next_pressure(false, 7 * GIB, 9 * GIB, 16 * GIB));
     }
 
     #[test]
