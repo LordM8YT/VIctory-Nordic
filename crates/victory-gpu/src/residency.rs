@@ -102,7 +102,11 @@ fn next_pressure(was: bool, physical: u64, commit: u64, total_physical: u64) -> 
     // becomes severe. Keep the existing thresholds on larger machines.
     let (enter_physical, enter_commit, leave_physical, leave_commit) =
         if total_physical <= 16 * GIB {
-            (4 * GIB, 6 * GIB, 6 * GIB, 8 * GIB)
+            // On a 16 GiB PC the game, Windows and the layer compete for
+            // resident pages. Start yielding speculative texture work sooner
+            // so paging does not become the frame-time bottleneck; require
+            // both physical and commit headroom to recover.
+            (6 * GIB, 8 * GIB, 8 * GIB, 10 * GIB)
         } else {
             (3 * GIB, 4 * GIB, 5 * GIB, 6 * GIB)
         };
@@ -199,13 +203,13 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_gib_hosts_enter_pressure_earlier_and_recover_with_headroom() {
-        assert!(next_pressure(false, 3 * GIB, 7 * GIB, 16 * GIB));
-        assert!(next_pressure(false, 8 * GIB, 5 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 5 * GIB, 9 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 7 * GIB, 7 * GIB, 16 * GIB));
-        assert!(!next_pressure(true, 6 * GIB, 8 * GIB, 16 * GIB));
-        assert!(!next_pressure(false, 5 * GIB, 7 * GIB, 16 * GIB));
+    fn sixteen_gib_hosts_enter_pressure_before_paging_and_recover_with_headroom() {
+        assert!(next_pressure(false, 5 * GIB, 12 * GIB, 16 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 7 * GIB, 16 * GIB));
+        assert!(next_pressure(true, 7 * GIB, 11 * GIB, 16 * GIB));
+        assert!(next_pressure(true, 9 * GIB, 9 * GIB, 16 * GIB));
+        assert!(!next_pressure(true, 8 * GIB, 10 * GIB, 16 * GIB));
+        assert!(!next_pressure(false, 7 * GIB, 9 * GIB, 16 * GIB));
     }
 
     #[test]
