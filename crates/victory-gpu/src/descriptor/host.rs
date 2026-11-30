@@ -242,23 +242,23 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
+/// when the slot is not in it ([`HostHeap::spanned`]; enabled by default;
+/// set `VICTORY_SPANS_QUICK=0` to retain the old always-locking path).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
-/// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// Ported from Belobug/VIctory-Belobug-AMD a284ca7. Every record the pass
+/// over records copied as bytes mirrors went by that one lock of the heap,
+/// from six threads, with the title's own threads and the texture passes:
+/// 4 of the 16 ms a frame the submitting thread waited for that pass were
+/// its threads waiting there (their run city4, timeline 113). When a slot
+/// has no placed view and its bit says it was never in the placed-span set,
+/// forgetting it cannot change that set, so the lock and no-op are skipped.
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
