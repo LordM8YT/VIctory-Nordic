@@ -3862,10 +3862,6 @@ mod tests {
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
 
-    /// Between the lines nothing starts; over the high one eviction starts
-    /// and takes the excess over the low one, a capped step at a time, until
-    /// the card is under the low one.
-    #[test]
     #[test]
     fn slot_eviction_scan_interval_tracks_pressure() {
         let budget = 1000;
@@ -3874,6 +3870,10 @@ mod tests {
         assert_eq!(slot_evict_interval_ms(budget, 860, 85), 750);
     }
 
+    /// Between the lines nothing starts; over the high one eviction starts
+    /// and takes the excess over the low one, a capped step at a time, until
+    /// the card is under the low one.
+    #[test]
     fn slot_eviction_starts_high_and_stops_low() {
         let (budget, high, low, cap) = (1000, 85, 75, 50);
         // Idle between the lines: nothing.
