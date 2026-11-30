@@ -2473,6 +2473,22 @@ fn slot_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u
     }
 }
 
+
+/// Adaptive interval between texture-eviction scans. Under severe pressure
+/// scan more often; near the low-water mark, back off to avoid repeatedly
+/// walking the full resource table on every submission.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_evict_interval_ms(budget: u64, used: u64, high: u64) -> u64 {
+    let urgent = high.saturating_add(5).min(99);
+    if used > budget / 100 * urgent {
+        100
+    } else if used > budget / 100 * high {
+        250
+    } else {
+        750
+    }
+}
+
 /// The latest frame of `ring` (frame, milliseconds, oldest first) at or
 /// before `at_ms`; `None` if the ring does not reach back that far.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2551,6 +2567,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     SLOT_STATE[0].store(u64::from(on), Relaxed);
     if need == 0 {
         return;
+    }
+    // The sweep calls this on every submission. Adapt the full resource-table
+    // scan to pressure instead of walking it repeatedly between useful passes.
+    // The compare-exchange also lets only one concurrent submission claim a pass.
+    static LAST_SCAN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let interval = slot_evict_interval_ms(budget, used, high);
+    let mut last = LAST_SCAN_MS.load(Relaxed);
+    loop {
+        if now_ms.saturating_sub(last) < interval {
+            return;
+        }
+        match LAST_SCAN_MS.compare_exchange_weak(last, now_ms, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => last = actual,
+        }
     }
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
@@ -3835,6 +3866,14 @@ mod tests {
     /// and takes the excess over the low one, a capped step at a time, until
     /// the card is under the low one.
     #[test]
+    #[test]
+    fn slot_eviction_scan_interval_tracks_pressure() {
+        let budget = 1000;
+        assert_eq!(slot_evict_interval_ms(budget, 960, 85), 100);
+        assert_eq!(slot_evict_interval_ms(budget, 900, 85), 250);
+        assert_eq!(slot_evict_interval_ms(budget, 860, 85), 750);
+    }
+
     fn slot_eviction_starts_high_and_stops_low() {
         let (budget, high, low, cap) = (1000, 85, 75, 50);
         // Idle between the lines: nothing.
